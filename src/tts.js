@@ -246,8 +246,109 @@ async function cleanupTempFile(filePath) {
   }
 }
 
+const EDGE_MAX_ATTEMPTS = 2;
+const GOOGLE_TTS_CHUNK_LIMIT = 180;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function splitTextForGoogleTts(text, maxLen = GOOGLE_TTS_CHUNK_LIMIT) {
+  const chunks = [];
+  let remaining = text.trim();
+
+  while (remaining.length > maxLen) {
+    let splitIdx = remaining.lastIndexOf('. ', maxLen);
+    if (splitIdx < maxLen * 0.4) {
+      splitIdx = remaining.lastIndexOf(' ', maxLen);
+    }
+    if (splitIdx <= 0) {
+      splitIdx = maxLen;
+    }
+
+    chunks.push(remaining.slice(0, splitIdx).trim());
+    remaining = remaining.slice(splitIdx).trim();
+  }
+
+  if (remaining) {
+    chunks.push(remaining);
+  }
+  return chunks;
+}
+
+async function synthesizeWithEdgeTts(text, voice, { rate, pitch, timeout }, filePath) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= EDGE_MAX_ATTEMPTS; attempt += 1) {
+    const tts = new EdgeTTS({
+      voice: voice.name,
+      lang: voice.lang,
+      outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
+      rate,
+      pitch,
+      timeout,
+    });
+
+    try {
+      await tts.ttsPromise(text, filePath);
+      const stats = await fs.promises.stat(filePath);
+      if (!stats.size) {
+        throw new Error('Edge TTS produced an empty audio file.');
+      }
+      return;
+    } catch (error) {
+      lastError = error;
+      await cleanupTempFile(filePath);
+      if (attempt < EDGE_MAX_ATTEMPTS) {
+        const jitterMs = 700 + Math.floor(Math.random() * 500);
+        await delay(jitterMs);
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+async function synthesizeWithGoogleTts(text, lang, filePath, timeout) {
+  const tl = lang && lang.startsWith('hi') ? 'hi' : 'en-IN';
+  const chunks = splitTextForGoogleTts(text);
+  const buffers = [];
+
+  for (const chunk of chunks) {
+    const url =
+      'https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=' +
+      encodeURIComponent(tl) +
+      '&q=' +
+      encodeURIComponent(chunk);
+
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(timeout),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Google TTS fallback failed with HTTP ${response.status}`);
+    }
+
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > 0) {
+      buffers.push(buf);
+    }
+  }
+
+  if (buffers.length === 0) {
+    throw new Error('Google TTS fallback produced empty audio.');
+  }
+
+  await fs.promises.writeFile(filePath, Buffer.concat(buffers));
+}
+
 /**
- * Synthesizes spoken audio to a temporary MP3 file in os.tmpdir() using Microsoft Edge Neural voices.
+ * Synthesizes spoken audio to a temporary MP3 file in os.tmpdir() using Microsoft Edge Neural voices,
+ * with automatic retry and Google Indian TTS fallback if Edge TTS rate-limits (429).
  * Always deletes the temp file if synthesis fails.
  *
  * @param {string} text
@@ -255,7 +356,7 @@ async function cleanupTempFile(filePath) {
  * @param {string} [options.voiceKey]
  * @param {string} [options.rate]
  * @param {string} [options.pitch]
- * @returns {Promise<{ filePath: string, voice: object }>}
+ * @returns {Promise<{ filePath: string, voice: object, provider: 'edge' | 'google' }>}
  */
 async function synthesizeSpeech(text, options = {}) {
   const cleaned = text?.trim();
@@ -272,27 +373,23 @@ async function synthesizeSpeech(text, options = {}) {
   const fileName = `ishu-tts-${Date.now()}-${crypto.randomUUID()}.mp3`;
   const filePath = path.join(os.tmpdir(), fileName);
 
-  const tts = new EdgeTTS({
-    voice: voice.name,
-    lang: voice.lang,
-    outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
-    rate,
-    pitch,
-    timeout,
-  });
-
   try {
-    await tts.ttsPromise(cleaned, filePath);
+    await synthesizeWithEdgeTts(cleaned, voice, { rate, pitch, timeout }, filePath);
+    return { filePath, voice, provider: 'edge' };
+  } catch (edgeError) {
+    console.warn(
+      `[TTS] Edge TTS unavailable (${edgeError.message}); falling back to Google TTS (${voice.lang}).`
+    );
 
-    const stats = await fs.promises.stat(filePath);
-    if (!stats.size) {
-      throw new Error('Edge TTS produced an empty audio file.');
+    try {
+      await synthesizeWithGoogleTts(cleaned, voice.lang, filePath, timeout);
+      return { filePath, voice, provider: 'google' };
+    } catch (fallbackError) {
+      await cleanupTempFile(filePath);
+      throw new Error(
+        `Edge TTS failed (${edgeError.message}) and fallback failed (${fallbackError.message})`
+      );
     }
-
-    return { filePath, voice };
-  } catch (error) {
-    await cleanupTempFile(filePath);
-    throw error;
   }
 }
 

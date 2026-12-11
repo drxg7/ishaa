@@ -204,6 +204,10 @@ async function ensureVoiceConnection(voiceChannel) {
     }
   });
 
+  connection.on('error', (error) => {
+    console.error(`[Queue:${guildId}] VoiceConnection error:`, error);
+  });
+
   try {
     await entersState(connection, VoiceConnectionStatus.Ready, VOICE_READY_TIMEOUT_MS);
     return { ok: true };
@@ -245,6 +249,7 @@ async function processQueue(guildId) {
   const generation = state.generation;
 
   let filePath;
+  let provider = 'edge';
   try {
     state.isSynthesizing = true;
     const guildConfig = getGuildSettings(guildId);
@@ -254,6 +259,7 @@ async function processQueue(guildId) {
       pitch: guildConfig.pitch,
     });
     filePath = result.filePath;
+    provider = result.provider || 'edge';
   } catch (error) {
     state.isSynthesizing = false;
     state.isProcessing = false;
@@ -303,6 +309,7 @@ async function processQueue(guildId) {
       inlineVolume: false,
     });
 
+    console.log(`[Queue:${guildId}] Playing TTS via ${provider} (${item.voiceKey}) in channel ${state.channelId}.`);
     state.player.play(resource);
   } catch (error) {
     console.error(`[Queue:${guildId}] Failed to start audio playback:`, error);
