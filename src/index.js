@@ -62,6 +62,30 @@ const AUTO_TTS_USER_IDS = (() => {
 const AUTO_TTS_REQUIRE_MUTED =
   String(process.env.AUTO_TTS_REQUIRE_MUTED || 'true').trim().toLowerCase() !== 'false';
 
+const MENTION_REPLY_USER_IDS = (() => {
+  const raw = process.env.MENTION_REPLY_USER_ID;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^(none|off|false)$/i.test(trimmed)) {
+      return new Set();
+    }
+    return new Set(
+      trimmed
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    );
+  }
+  return new Set([DEFAULT_AUTO_TTS_USER_ID]);
+})();
+
+const MENTION_REPLY_TEXT =
+  (process.env.MENTION_REPLY_TEXT || 'Padhai Karne Do Yaarw').trim() ||
+  'Padhai Karne Do Yaarw';
+
+const MENTION_REPLY_COOLDOWN_MS = 5000;
+const mentionCooldowns = new Map();
+
 const ENABLE_MESSAGE_CONTENT = (() => {
   const raw = process.env.ENABLE_MESSAGE_CONTENT;
   if (raw !== undefined && raw.trim() !== '') {
@@ -247,10 +271,11 @@ function createDiscordClient(includeMessageContent = ENABLE_MESSAGE_CONTENT) {
   const intents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessages,
   ];
 
   if (includeMessageContent) {
-    intents.push(GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent);
+    intents.push(GatewayIntentBits.MessageContent);
   }
 
   return new Client({ intents });
@@ -689,6 +714,33 @@ async function handleSlashCommand(interaction) {
   }
 }
 
+function shouldAutoReplyMention(message) {
+  if (!message?.guild || message.author?.bot) return false;
+  if (MENTION_REPLY_USER_IDS.size === 0) return false;
+  if (MENTION_REPLY_USER_IDS.has(message.author.id)) return false;
+
+  const mentionedUsers = message.mentions?.users;
+  if (!mentionedUsers) return false;
+
+  for (const targetId of MENTION_REPLY_USER_IDS) {
+    if (mentionedUsers.has(targetId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleMentionAutoReply(message) {
+  if (!shouldAutoReplyMention(message)) return;
+
+  const now = Date.now();
+  const lastReplyAt = mentionCooldowns.get(message.channel.id) || 0;
+  if (now - lastReplyAt < MENTION_REPLY_COOLDOWN_MS) return;
+
+  mentionCooldowns.set(message.channel.id, now);
+  await message.reply({ content: MENTION_REPLY_TEXT }).catch(() => {});
+}
+
 function shouldAutoTtsUserMessage(message) {
   if (!message?.guild || message.author?.bot) return false;
   if (!AUTO_TTS_USER_IDS.has(message.author.id)) return false;
@@ -892,18 +944,21 @@ function registerEventHandlers(client, messageContentEnabled = ENABLE_MESSAGE_CO
     }
   });
 
-  if (messageContentEnabled) {
-    client.on(Events.MessageCreate, async (message) => {
-      try {
+  client.on(Events.MessageCreate, async (message) => {
+    try {
+      await handleMentionAutoReply(message);
+      if (messageContentEnabled) {
         await handlePrefixOrAutoMessage(message);
-      } catch (error) {
-        console.error('[MessageCommand] Error handling message:', error);
+      }
+    } catch (error) {
+      console.error('[MessageCommand] Error handling message:', error);
+      if (messageContentEnabled) {
         await message
           .reply('Something went wrong while processing that command.')
           .catch(() => {});
       }
-    });
-  }
+    }
+  });
 
   client.on(Events.VoiceStateUpdate, (oldState, newState) => {
     const guild = oldState.guild || newState.guild;
@@ -1042,6 +1097,8 @@ if (require.main === module) {
 
 module.exports = {
   AUTO_TTS_USER_IDS,
+  MENTION_REPLY_TEXT,
+  MENTION_REPLY_USER_IDS,
   buildHelpEmbed,
   createDiscordClient,
   executeSettings,
@@ -1049,6 +1106,7 @@ module.exports = {
   executeVoice,
   getSlashCommandDefinitions,
   isPlaceholderOrMissingToken,
+  shouldAutoReplyMention,
   shouldAutoTtsUserMessage,
   start,
 };
