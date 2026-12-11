@@ -2,6 +2,9 @@
 
 require('dotenv/config');
 
+const { execFileSync, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 const sodium = require('libsodium-wrappers');
 const {
   ActivityType,
@@ -864,11 +867,42 @@ function registerEventHandlers(client) {
   });
 }
 
+function ensureFfmpegBinary() {
+  let ffmpegPath = null;
+  try {
+    ffmpegPath = require('ffmpeg-static');
+  } catch {
+    ffmpegPath = null;
+  }
+
+  if (ffmpegPath && fs.existsSync(ffmpegPath)) {
+    return;
+  }
+
+  const systemFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+  if (systemFfmpeg.status === 0) {
+    return;
+  }
+
+  const installScript = path.join(process.cwd(), 'node_modules', 'ffmpeg-static', 'install.js');
+  if (!fs.existsSync(installScript)) {
+    console.warn('[Startup] ffmpeg binary not found; voice playback may fail until ffmpeg is installed.');
+    return;
+  }
+
+  console.log('[Startup] ffmpeg-static binary missing (blocked by npm install-scripts). Downloading binary...');
+  try {
+    execFileSync(process.execPath, [installScript], { stdio: 'inherit' });
+  } catch (error) {
+    console.error('[Startup] Failed to download ffmpeg-static binary:', error.message);
+  }
+}
+
 async function start() {
   await sodium.ready;
 
   const isCheckMode = process.argv.includes('--check');
-  const token = process.env.DISCORD_TOKEN;
+  const token = process.env.DISCORD_TOKEN || process.env.BOT_TOKEN || process.env.TOKEN;
 
   const client = createDiscordClient();
   registerEventHandlers(client);
@@ -893,12 +927,20 @@ async function start() {
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
 
   if (isCheckMode || isPlaceholderOrMissingToken(token)) {
-    console.log(
-      '[Startup] All modules and voice dependencies loaded cleanly. Skipping Discord login (missing/placeholder DISCORD_TOKEN or --check mode).'
-    );
+    if (isCheckMode) {
+      console.log(
+        '[Startup] All modules and voice dependencies loaded cleanly. Skipping Discord login (--check mode).'
+      );
+    } else {
+      console.log(
+        '[Startup] All modules and voice dependencies loaded cleanly. Skipping Discord login (DISCORD_TOKEN is missing or still a placeholder — set it in .env or your host environment variables).'
+      );
+    }
     client.destroy();
     return;
   }
+
+  ensureFfmpegBinary();
 
   try {
     await client.login(token.trim());
