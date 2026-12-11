@@ -40,8 +40,35 @@ const {
 
 const BOT_NAME = (process.env.BOT_NAME || 'Ishaa').trim() || 'Ishaa';
 const PREFIX = (process.env.COMMAND_PREFIX || '!').trim() || '!';
-const ENABLE_MESSAGE_CONTENT =
-  String(process.env.ENABLE_MESSAGE_CONTENT || '').trim().toLowerCase() === 'true';
+const DEFAULT_AUTO_TTS_USER_ID = '1577041708292513868';
+
+const AUTO_TTS_USER_IDS = (() => {
+  const raw = process.env.AUTO_TTS_USER_ID;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^(none|off|false)$/i.test(trimmed)) {
+      return new Set();
+    }
+    return new Set(
+      trimmed
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    );
+  }
+  return new Set([DEFAULT_AUTO_TTS_USER_ID]);
+})();
+
+const AUTO_TTS_REQUIRE_MUTED =
+  String(process.env.AUTO_TTS_REQUIRE_MUTED || 'true').trim().toLowerCase() !== 'false';
+
+const ENABLE_MESSAGE_CONTENT = (() => {
+  const raw = process.env.ENABLE_MESSAGE_CONTENT;
+  if (raw !== undefined && raw.trim() !== '') {
+    return raw.trim().toLowerCase() === 'true';
+  }
+  return AUTO_TTS_USER_IDS.size > 0;
+})();
 
 const MAX_TTS_LENGTH = (() => {
   const parsed = Number.parseInt(process.env.MAX_TTS_LENGTH || '500', 10);
@@ -216,13 +243,13 @@ function buildHelpEmbed(guildId, userId = null) {
     .setTimestamp();
 }
 
-function createDiscordClient() {
+function createDiscordClient(includeMessageContent = ENABLE_MESSAGE_CONTENT) {
   const intents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildVoiceStates,
   ];
 
-  if (ENABLE_MESSAGE_CONTENT) {
+  if (includeMessageContent) {
     intents.push(GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent);
   }
 
@@ -662,13 +689,40 @@ async function handleSlashCommand(interaction) {
   }
 }
 
-async function handleAutoReadMessage(message) {
-  const { setupChannelId } = getGuildTtsSettings(message.guild.id);
-  if (!setupChannelId || message.channel.id !== setupChannelId) return;
+function shouldAutoTtsUserMessage(message) {
+  if (!message?.guild || message.author?.bot) return false;
+  if (!AUTO_TTS_USER_IDS.has(message.author.id)) return false;
 
-  // Ignore comments starting with // or ; so users can chat silently in the setup channel
+  const voiceState = message.member?.voice;
+  if (!voiceState?.channel) return false;
+  if (AUTO_TTS_REQUIRE_MUTED && !voiceState.mute) return false;
+
+  return true;
+}
+
+async function handleAutoReadMessage(message) {
   const content = message.content.trim();
   if (!content || content.startsWith('//') || content.startsWith(';')) return;
+
+  const isAutoTtsUser = shouldAutoTtsUserMessage(message);
+  if (isAutoTtsUser) {
+    const result = await executeSay({
+      guild: message.guild,
+      member: message.member,
+      channel: message.channel,
+      author: message.author,
+      rawText: content,
+      mentions: message.mentions,
+    });
+
+    if (result.ok) {
+      await message.react('🔊').catch(() => {});
+    }
+    return;
+  }
+
+  const { setupChannelId } = getGuildTtsSettings(message.guild.id);
+  if (!setupChannelId || message.channel.id !== setupChannelId) return;
 
   const connectedChannelId = getConnectedChannelId(message.guild.id);
   const memberChannelId = message.member?.voice?.channelId;
@@ -803,10 +857,15 @@ async function handlePrefixOrAutoMessage(message) {
   }
 }
 
-function registerEventHandlers(client) {
+function registerEventHandlers(client, messageContentEnabled = ENABLE_MESSAGE_CONTENT) {
   client.once(Events.ClientReady, async (readyClient) => {
+    const autoIds = Array.from(AUTO_TTS_USER_IDS);
+    const autoNote =
+      messageContentEnabled && autoIds.length > 0
+        ? `, auto-TTS for muted user(s): ${autoIds.join(', ')}`
+        : '';
     console.log(
-      `[Bot] ${BOT_NAME} logged in as ${readyClient.user.tag} (slash commands active${ENABLE_MESSAGE_CONTENT ? `, prefix: "${PREFIX}" + auto-read` : ''})`
+      `[Bot] ${BOT_NAME} logged in as ${readyClient.user.tag} (slash commands active${messageContentEnabled ? `, prefix: "${PREFIX}"${autoNote}` : ''})`
     );
     readyClient.user.setActivity(`/say | ${BOT_NAME} TTS`, {
       type: ActivityType.Listening,
@@ -833,7 +892,7 @@ function registerEventHandlers(client) {
     }
   });
 
-  if (ENABLE_MESSAGE_CONTENT) {
+  if (messageContentEnabled) {
     client.on(Events.MessageCreate, async (message) => {
       try {
         await handlePrefixOrAutoMessage(message);
@@ -904,8 +963,8 @@ async function start() {
   const isCheckMode = process.argv.includes('--check');
   const token = process.env.DISCORD_TOKEN || process.env.BOT_TOKEN || process.env.TOKEN;
 
-  const client = createDiscordClient();
-  registerEventHandlers(client);
+  let activeClient = createDiscordClient(ENABLE_MESSAGE_CONTENT);
+  registerEventHandlers(activeClient, ENABLE_MESSAGE_CONTENT);
 
   let isShuttingDown = false;
   const shutdown = async (signal) => {
@@ -915,7 +974,7 @@ async function start() {
     console.log(`[Shutdown] Received ${signal}. Cleaning up voice connections and temp files...`);
     try {
       await shutdownAll();
-      client.destroy();
+      activeClient.destroy();
     } catch (error) {
       console.error('[Shutdown] Cleanup error:', error);
     } finally {
@@ -936,19 +995,32 @@ async function start() {
         '[Startup] All modules and voice dependencies loaded cleanly. Skipping Discord login (DISCORD_TOKEN is missing or still a placeholder — set it in .env or your host environment variables).'
       );
     }
-    client.destroy();
+    activeClient.destroy();
     return;
   }
 
   ensureFfmpegBinary();
 
   try {
-    await client.login(token.trim());
+    await activeClient.login(token.trim());
   } catch (error) {
-    if (/disallowed intents/i.test(error.message)) {
-      console.error(
-        '[Startup] Discord rejected privileged intents. Either set ENABLE_MESSAGE_CONTENT=false in .env to use Slash Commands only, or enable "Message Content Intent" in the Discord Developer Portal.'
+    if (/disallowed intents/i.test(error.message) && ENABLE_MESSAGE_CONTENT) {
+      console.warn(
+        '[Startup] Message Content Intent is disabled in Discord Developer Portal! Enable it under Bot -> Privileged Gateway Intents for muted auto-TTS. Falling back to Slash Commands only...'
       );
+      activeClient.destroy();
+      activeClient = createDiscordClient(false);
+      registerEventHandlers(activeClient, false);
+
+      try {
+        await activeClient.login(token.trim());
+        return;
+      } catch (fallbackError) {
+        console.error(
+          '[Startup] Failed to log in to Discord:',
+          fallbackError.message
+        );
+      }
     } else {
       console.error(
         '[Startup] Failed to log in to Discord. Verify DISCORD_TOKEN in your .env file:',
@@ -956,7 +1028,7 @@ async function start() {
       );
     }
     await shutdownAll();
-    client.destroy();
+    activeClient.destroy();
     process.exitCode = 1;
   }
 }
@@ -969,6 +1041,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  AUTO_TTS_USER_IDS,
   buildHelpEmbed,
   createDiscordClient,
   executeSettings,
@@ -976,5 +1049,6 @@ module.exports = {
   executeVoice,
   getSlashCommandDefinitions,
   isPlaceholderOrMissingToken,
+  shouldAutoTtsUserMessage,
   start,
 };

@@ -4,6 +4,7 @@ A production-ready Node.js Discord TTS bot for **Ishaa**, powered by Microsoft E
 
 ## Features
 
+- **Muted User Auto-TTS (`AUTO_TTS_USER_ID`)**: Automatically joins and speaks any message typed by configured user IDs (default: `1577041708292513868`) whenever they are muted in a voice channel (requires **Message Content Intent** enabled in the Discord Developer Portal; automatically falls back to Slash Commands if disabled).
 - **Slash Commands by Default**: `/join`, `/say`, `/setup`, `/voice`, `/settings`, `/skip`, `/stop`, `/leave`, and `/ttshelp` work out of the box with no privileged intents required.
 - **Auto-Read TTS Channel (`/setup` + `/join`)**: Designate a dedicated text channel where messages typed by members in the voice channel are automatically read aloud (requires **Message Content Intent** + `ENABLE_MESSAGE_CONTENT=true`). Start ignored chat messages with `//` or `;`.
 - **Per-User & Per-Server Voices (`/voice`)**: Each user in voice can choose their own personal Indian neural voice (`scope: personal`) or fall back to the server default (`scope: server`).
